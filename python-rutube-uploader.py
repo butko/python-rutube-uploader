@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Версия: v1.9
+# Версия: v1.10
 """
 Загружает одно видео из локальной папки в RuTube Studio.
 
@@ -10,12 +10,15 @@
   4. Проверяет студию по aria-label аватара. Если открыта другая —
      переключает через меню аватара на студию из конфига.
   5. Загружает файл, ставит название из имени файла.
+     Если рядом есть .txt с тем же именем — добавляет его текст
+     к автошаблону описания RuTube (сверху, через пустую строку).
   6. Читает первый экран «Запланированные» в нужном разделе,
      находит ближайший свободный день начиная с завтра, ставит publish_hour МСК.
   7. Кликает «Запланировать», ждёт закрытия окна.
   8. Поллингом проверяет, что карточка с названием появилась в разделе
      «Видео» или «Shorts», в фильтре «Все» или «Запланированные».
-  9. При успехе переносит файл в archive_dir, иначе — в failed_dir.
+  9. При успехе переносит файл в archive_dir (вместе с .txt, если был),
+     иначе — в failed_dir.
 
 Режим --login:
   Открывает видимый браузер с тем же профилем для ручного входа
@@ -77,6 +80,10 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
 
+# Описание: лимит RuTube 5000 символов; разделитель — пустая строка.
+MAX_DESCRIPTION_LENGTH = 5000
+DESCRIPTION_SEPARATOR = "\n\n"
+
 # Заполняются в run() из конфига.
 _WAIT_TIMEOUT = DEFAULT_WAIT_TIMEOUT
 _UPLOAD_TIMEOUT = DEFAULT_UPLOAD_TIMEOUT
@@ -95,6 +102,10 @@ SEL_STUDIO_CARD = (
 SEL_FILE_INPUT = (By.CSS_SELECTOR, "[data-testid='upload-video-popup'] input[type='file']")
 SEL_EDITOR_DIALOG = (By.CSS_SELECTOR, "[data-testid='video-editor-layout']")
 SEL_TITLE_INPUT = (By.CSS_SELECTOR, "[data-testid='video-editor-layout'] input[name='title']")
+SEL_DESCRIPTION_TEXTAREA = (
+    By.CSS_SELECTOR,
+    "[data-testid='video-editor-layout'] textarea[name='description']",
+)
 SEL_RADIO_DELAYED = (By.CSS_SELECTOR, "[data-testid='video-editor-layout'] input[type='radio'][value='delayed']")
 SEL_SUBMIT_BUTTON = (By.CSS_SELECTOR, "[data-testid='video-editor-layout'] button[type='submit']")
 SEL_DAY = (By.CSS_SELECTOR, "[data-testid='video-editor-layout'] div[role='spinbutton'][aria-valuemin='1'][aria-valuemax='31']")
@@ -166,6 +177,87 @@ def find_oldest_video(source_dir: Path, extensions: set[str]) -> Path | None:
 
     candidates.sort(key=lambda x: x[0])
     return candidates[0][1]
+
+
+# ---------------------------------------------------------------------------
+# Описание видео (.txt рядом с видео)
+# ---------------------------------------------------------------------------
+
+def find_description_file(video_path: Path) -> Path | None:
+    """Ищет .txt с тем же именем (без расширения), что у видео, в той же папке.
+
+    Расширение .txt — регистронезависимо (проверяются .txt и .TXT).
+    """
+    for ext in (".txt", ".TXT"):
+        candidate = video_path.with_suffix(ext)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def read_description(video_path: Path) -> str | None:
+    """Читает описание из .txt-файла рядом с видео.
+
+    Возвращает None, если:
+    - файла нет;
+    - файл пуст (только пробелы/переводы строк);
+    - файл не удалось прочитать или декодировать.
+    """
+    desc_path = find_description_file(video_path)
+    if desc_path is None:
+        return None
+
+    try:
+        text = desc_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        logging.warning("Не удалось прочитать описание %s: %s", desc_path.name, exc)
+        return None
+
+    # Нормализуем переводы строк и убираем пустые края
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        logging.info("Файл описания пуст: %s", desc_path.name)
+        return None
+
+    logging.info("Описание прочитано: %s (%d символов)", desc_path.name, len(text))
+    return text
+
+
+def build_final_description(our_desc: str, template: str) -> str:
+    """Склеивает наше описание с автошаблоном RuTube.
+
+    Наше описание идёт сверху, шаблон снизу, между ними — пустая строка.
+    Если суммарная длина превышает лимит RuTube, наше описание обрезается.
+    """
+    if not our_desc:
+        return template
+
+    if not template:
+        if len(our_desc) > MAX_DESCRIPTION_LENGTH:
+            logging.warning(
+                "Описание (%d символов) обрезано до %d (лимит RuTube)",
+                len(our_desc), MAX_DESCRIPTION_LENGTH,
+            )
+            return our_desc[:MAX_DESCRIPTION_LENGTH].rstrip()
+        return our_desc
+
+    available = MAX_DESCRIPTION_LENGTH - len(template) - len(DESCRIPTION_SEPARATOR)
+    if available <= 0:
+        logging.warning(
+            "Шаблон RuTube занимает %d символов — места для нашего описания нет",
+            len(template),
+        )
+        return template
+
+    our_part = our_desc
+    if len(our_part) > available:
+        logging.warning(
+            "Наше описание (%d символов) обрезано до %d (лимит %d, шаблон %d)",
+            len(our_desc), available, MAX_DESCRIPTION_LENGTH, len(template),
+        )
+        our_part = our_desc[:available].rstrip()
+
+    return our_part + DESCRIPTION_SEPARATOR + template
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +570,114 @@ def set_title(driver: webdriver.Chrome, title: str):
     logging.info("Название установлено: %r", title)
 
 
+def get_description_template(driver: webdriver.Chrome, timeout: float = 3.0) -> str:
+    """Ждёт появления автошаблона в поле описания и возвращает его.
+
+    RuTube подставляет шаблон из настроек канала при открытии формы.
+    Если за timeout шаблон так и не появился — возвращает то, что есть
+    (пустую строку, если ничего).
+    """
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        try:
+            textarea = driver.find_element(*SEL_DESCRIPTION_TEXTAREA)
+            value = driver.execute_script("return arguments[0].value || '';", textarea) or ""
+            last = value
+            if value:
+                return value
+        except (NoSuchElementException, WebDriverException):
+            pass
+        time.sleep(0.2)
+    return last
+
+
+def set_description(driver: webdriver.Chrome, new_value: str) -> bool:
+    """Устанавливает описание в поле textarea[name='description'].
+
+    Пробует через JS с React-совместимым событием (быстро, работает с
+    контролируемыми компонентами). При неудаче — через send_keys.
+    Возвращает True при подтверждённой установке.
+    """
+    try:
+        textarea = wait_any(driver, SEL_DESCRIPTION_TEXTAREA, timeout=10)
+    except TimeoutException:
+        logging.error("Поле описания не найдено в форме редактора")
+        return False
+
+    # Попытка 1: JS с native setter + input event
+    try:
+        driver.execute_script(
+            """
+            var el = arguments[0];
+            var val = arguments[1];
+            var proto = window.HTMLTextAreaElement.prototype;
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+            setter.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            """,
+            textarea, new_value,
+        )
+        time.sleep(0.3)
+        actual = driver.execute_script("return arguments[0].value || '';", textarea) or ""
+        if actual == new_value:
+            logging.info("Описание установлено через JS (%d символов)", len(new_value))
+            return True
+        logging.warning(
+            "JS-установка описания не подтвердилась (получено %d, ожидалось %d)",
+            len(actual), len(new_value),
+        )
+    except WebDriverException as exc:
+        logging.warning("JS-установка описания не сработала: %s", exc)
+
+    # Попытка 2: send_keys
+    try:
+        logging.info("Пробую установить описание через send_keys...")
+        safe_click(driver, textarea)
+        time.sleep(0.2)
+        textarea.send_keys(Keys.CONTROL, "a")
+        time.sleep(0.2)
+        textarea.send_keys(Keys.DELETE)
+        time.sleep(0.2)
+        textarea.send_keys(new_value)
+        time.sleep(0.5)
+        actual = driver.execute_script("return arguments[0].value || '';", textarea) or ""
+        if actual == new_value:
+            logging.info("Описание установлено через send_keys (%d символов)", len(new_value))
+            return True
+        logging.warning(
+            "send_keys-установка описания не подтвердилась (получено %d, ожидалось %d)",
+            len(actual), len(new_value),
+        )
+    except WebDriverException as exc:
+        logging.error("send_keys-установка описания не сработала: %s", exc)
+
+    return False
+
+
+def apply_description(driver: webdriver.Chrome, our_desc: str) -> None:
+    """Добавляет наше описание к автошаблону RuTube (сверху, через пустую строку)."""
+    template = get_description_template(driver)
+    logging.info("Автошаблон RuTube: %d символов", len(template))
+
+    final = build_final_description(our_desc, template)
+    if final == template:
+        logging.info("Итоговое описание совпадает с шаблоном — поле не трогаю")
+        return
+
+    ok = set_description(driver, final)
+    if ok:
+        logging.info(
+            "Описание установлено: наше %d + шаблон %d = %d символов",
+            len(our_desc), len(template), len(final),
+        )
+    else:
+        logging.warning(
+            "Не удалось установить описание — RuTube останется с автошаблоном"
+        )
+
+
 def click_filter_by_text(driver: webdriver.Chrome, text: str, timeout: int | None = None) -> bool:
     """Кликает фильтр по его видимому тексту. Возвращает True при успехе."""
     try:
@@ -629,13 +829,7 @@ def submit_schedule(driver: webdriver.Chrome):
 
 
 def verify_upload(driver: webdriver.Chrome, title: str, timeout: int | None = None) -> bool:
-    """Ищет карточку с названием в обоих разделах с поллингом.
-
-    Свежезагруженные видео видны в фильтре «Все» (статус «Обработка»),
-    но ещё не появились в «Запланированные» — туда они попадают после
-    обработки. Поэтому проверяем оба фильтра. Оба раздела (Видео и Shorts)
-    тоже проверяются — RuTube может автоопределить тип иначе, чем ffprobe.
-    """
+    """Ищет карточку с названием в обоих разделах с поллингом."""
     if timeout is None:
         timeout = _UPLOAD_TIMEOUT
     title_norm = title.strip()
@@ -707,24 +901,31 @@ def move_file(src: Path, dst_dir: Path) -> Path:
     return dst
 
 
+def move_video_and_description(video_path: Path, dst_dir: Path) -> None:
+    """Переносит видео и его .txt-описание (если есть) в целевую папку."""
+    desc_path = find_description_file(video_path)
+
+    dst_video = move_file(video_path, dst_dir)
+    logging.info("Видео перемещено: %s", dst_video)
+
+    if desc_path is not None:
+        try:
+            dst_desc = move_file(desc_path, dst_dir)
+            logging.info("Описание перемещено: %s", dst_desc)
+        except OSError as exc:
+            logging.warning("Не удалось перенести описание %s: %s", desc_path, exc)
+
+
 # ---------------------------------------------------------------------------
 # Режим --login: ручной вход в RuTube Studio
 # ---------------------------------------------------------------------------
 
 def do_login(config: configparser.ConfigParser) -> int:
-    """Открывает видимый браузер с профилем для ручного входа.
-
-    Пользователь логинится в RuTube Studio, при необходимости переключается
-    на нужную студию, затем нажимает Enter в терминале. Сессия сохраняется
-    в browser_profile/ и используется при последующих запусках.
-
-    Никакая логика загрузки при этом не выполняется.
-    """
+    """Открывает видимый браузер с профилем для ручного входа."""
     options = Options()
     options.binary_location = config.get(
         "browser", "browser_binary", fallback=DEFAULT_BROWSER_BINARY
     ).strip()
-    # Видимый браузер (без --headless)
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--window-size=1920,1080")
@@ -835,6 +1036,9 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
         logging.error("Имя файла не даёт названия: %s", video)
         return 1
 
+    # Описание из .txt (если есть) — читаем заранее
+    our_description = read_description(video)
+
     driver = build_driver(config, debug)
     try:
         logging.info("Открываю Studio /videos")
@@ -859,6 +1063,13 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
         upload_file(driver, video)
         wait_editor(driver)
         set_title(driver, title)
+
+        # Описание (если .txt был и прочитался) — добавляем к автошаблону
+        if our_description:
+            apply_description(driver, our_description)
+        else:
+            logging.info("Описание из файла не задано — RuTube останется с автошаблоном")
+
         fill_schedule(driver, publish_dt)
         submit_schedule(driver)
 
@@ -867,12 +1078,10 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
                 "Карточка %r не найдена ни в одном разделе/фильтре. Файл в карантин.",
                 title,
             )
-            dst = move_file(video, failed_dir)
-            logging.warning("Файл перемещён в карантин: %s", dst)
+            move_video_and_description(video, failed_dir)
             return 1
 
-        dst = move_file(video, archive_dir)
-        logging.info("Файл перемещён в архив: %s", dst)
+        move_video_and_description(video, archive_dir)
         logging.info(
             "Итог: загружено одно видео — %s, тип %s, слот %s МСК.",
             video.name, kind, publish_dt.strftime("%d.%m.%Y %H:%M"),
@@ -914,7 +1123,7 @@ def main() -> int:
             logging.FileHandler(log_path, mode="a", encoding="utf-8"),
         ],
     )
-    logging.info("=== Запуск rutube_uploader (v1.9) ===")
+    logging.info("=== Запуск rutube_uploader (v1.10) ===")
     logging.info("Конфиг: %s", config_path)
 
     if not config_path.is_file():
